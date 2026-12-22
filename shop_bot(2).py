@@ -506,5 +506,21 @@ def run_bot():
             time.sleep(3)
 
 
+import threading
+from http.server import HTTPServer, BaseHTTPRequestHandler
+
+class KeepAliveHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"Farid Perfume Bot is Running!")
+
+def run_web_server():
+    port = int(os.environ.get("PORT", 8080))
+    server = HTTPServer(("0.0.0.0", port), KeepAliveHandler)
+    server.serve_forever()
+
 if __name__ == "__main__":
+    threading.Thread(target=run_web_server, daemon=True).start()
     run_bot()
+
