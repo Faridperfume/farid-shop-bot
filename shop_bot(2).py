@@ -6,11 +6,9 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import requests
 
-# --- تنظیمات اصلی (این دو خط را پر کنید) ---
 BOT_TOKEN = "9182855261:AAFc2XICdeqAcHrXWtYe-jTRxRfxywhmqhM"
 ADMIN_CHAT_ID = 7079034310
 
-# تنظیمات گیت‌هاب
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
 GITHUB_REPO = "Amirandedx/farid-shop-bot"
 GITHUB_BRANCH = "main"
@@ -25,7 +23,7 @@ DEFAULT_CATEGORIES = [
     "مراقبت پوست و مو",
 ]
 
-API_BASE = f"https://telegram.org{BOT_TOKEN}"
+API_BASE = "https://api.telegram.org/bot" + BOT_TOKEN
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -62,9 +60,9 @@ def save_json(path, data):
 def sync_products_to_github(products):
     if not GITHUB_TOKEN:
         return False
-    url = f"https://github.com{GITHUB_REPO}/contents/{PRODUCTS_FILE}"
+    url = "https://api.github.com/repos/" + GITHUB_REPO + "/contents/" + PRODUCTS_FILE
     headers = {
-        "Authorization": f"token {GITHUB_TOKEN}",
+        "Authorization": "token " + GITHUB_TOKEN,
         "Accept": "application/vnd.github.v3+json",
     }
     try:
@@ -92,7 +90,7 @@ def sync_products_to_github(products):
 
 
 def tg_request(method, params=None, timeout=30):
-    url = f"{API_BASE}/{method}"
+    url = API_BASE + "/" + method
     resp = requests.get(url, params=params or {}, timeout=timeout)
     resp.raise_for_status()
     data = resp.json()
@@ -154,7 +152,14 @@ def products_keyboard(products, cat_name):
     rows = []
     for idx, p in enumerate(products):
         if (p.get("category") or "عمومی") == cat_name:
-            rows.append([{"text": f"🛍 {p.get('name', 'محصول')} | {format_price(p.get('price', ''))}", "callback_data": f"prod:{idx}"}])
+            rows.append(
+                [
+                    {
+                        "text": f"🛍 {p.get('name', 'محصول')} | {format_price(p.get('price', ''))}",
+                        "callback_data": f"prod:{idx}",
+                    }
+                ]
+            )
     rows.append([{"text": "🔙 بازگشت به دسته‌بندی‌ها", "callback_data": "back_cats"}])
     return {"inline_keyboard": rows}
 
@@ -298,7 +303,187 @@ def handle_message(msg, products, orders, user_state):
     chat_id = msg.get("chat", {}).get("id")
     text = (msg.get("text") or "").strip()
     if not chat_id or not text:
+        return
 
-if name == "main":
-threading.Thread(target=run_web_server, daemon=True).start()
-run_bot()
+    key = str(chat_id)
+
+    if text in ("/start", "شروع", "منو"):
+        user_state.pop(key, None)
+        save_json(STATE_FILE, user_state)
+        welcome = "سلام! به فروشگاه اینترنتی فرید پرفیوم خوش آمدید.\nبرای خرید، ابتدا دسته‌بندی را انتخاب کنید:"
+        if is_admin(chat_id):
+            welcome += "\n\n(ادمین: /add برای افزودن محصول | /orders برای دیدن سفارش‌ها)"
+        send_message(chat_id, welcome, categories_keyboard(get_categories(products)))
+        return
+
+    if text == "/cancel":
+        user_state.pop(key, None)
+        save_json(STATE_FILE, user_state)
+        send_message(
+            chat_id,
+            "فرآیند لغو شد. به منوی دسته‌بندی‌ها بازگشتید:",
+            categories_keyboard(get_categories(products)),
+        )
+        return
+
+    if is_admin(chat_id) and text == "/add":
+        user_state[key] = {"role": "admin_add", "step": "choose_cat"}
+        save_json(STATE_FILE, user_state)
+        send_message(chat_id, "دسته‌بندی محصول جدید را انتخاب کنید:", admin_cat_keyboard(get_categories(products)))
+        return
+
+    if is_admin(chat_id) and text == "/orders":
+        if not orders:
+            send_message(chat_id, "هنوز سفارشی ثبت نشده است.")
+            return
+        lines = ["📦 آخرین سفارش‌های ثبت‌شده:"]
+        for i, o in enumerate(orders[-15:], start=1):
+            lines.append(
+                f"{i}. {o.get('product')} | تعداد: {o.get('qty')} | {format_price(o.get('price', ''))}\n"
+                f"   مشتری: {o.get('customer_name')} | تماس: {o.get('phone')}\n"
+                f"   آدرس: {o.get('address', 'ثبت نشده')}"
+            )
+        send_message(chat_id, "\n".join(lines))
+        return
+
+    st = user_state.get(key)
+
+    if st and st.get("role") == "admin_add" and is_admin(chat_id):
+        step = st.get("step")
+        if step == "name":
+            st["name"] = text
+            st["step"] = "price"
+            user_state[key] = st
+            save_json(STATE_FILE, user_state)
+            send_message(chat_id, "قیمت محصول را وارد کنید (مثال: 450,000 یا 450,000 تومان):")
+            return
+        if step == "price":
+            st["price"] = text
+            st["step"] = "stock"
+            user_state[key] = st
+            save_json(STATE_FILE, user_state)
+            send_message(chat_id, "موجودی محصول را وارد کنید (مثال: 10):")
+            return
+        if step == "stock":
+            new_prod = {
+                "category": st.get("category", DEFAULT_CATEGORIES[0]),
+                "name": st.get("name", ""),
+                "price": st.get("price", ""),
+                "stock": text,
+            }
+            products.append(new_prod)
+            save_json(PRODUCTS_FILE, products)
+            saved_cloud = sync_products_to_github(products)
+            user_state.pop(key, None)
+            save_json(STATE_FILE, user_state)
+            status_msg = "✅ در گیت‌هاب نیز برای همیشه ذخیره شد." if saved_cloud else "⚠️ فقط موقت ذخیره شد."
+            send_message(
+                chat_id,
+                f"✅ محصول «{new_prod['name']}» ({format_price(new_prod['price'])}) در دسته «{new_prod['category']}» ثبت شد.\n{status_msg}",
+                categories_keyboard(get_categories(products)),
+            )
+            return
+
+    if st and st.get("role") == "customer":
+        step = st.get("step")
+        if step == "qty":
+            if not text.isdigit() or int(text) <= 0:
+                send_message(chat_id, "لطفاً تعداد را با عدد صحیح وارد کنید (مثال: 1):")
+                return
+            st["qty"] = int(text)
+            st["step"] = "name"
+            user_state[key] = st
+            save_json(STATE_FILE, user_state)
+            send_message(chat_id, "مرحله ۲ از ۴ — نام و نام خانوادگی خود را بنویسید:")
+            return
+        if step == "name":
+            st["customer_name"] = text
+            st["step"] = "phone"
+            user_state[key] = st
+            save_json(STATE_FILE, user_state)
+            send_message(chat_id, "مرحله ۳ از ۴ — شماره تماس خود را بنویسید:")
+            return
+        if step == "phone":
+            st["phone"] = text
+            st["step"] = "address"
+            user_state[key] = st
+            save_json(STATE_FILE, user_state)
+            send_message(chat_id, "مرحله ۴ از ۴ — آدرس پستی یا نشانی تحویل را بنویسید:")
+            return
+        if step == "address":
+            order_code = f"ORD-{int(time.time()) % 100000}"
+            order_record = {
+                "order_code": order_code,
+                "user_id": chat_id,
+                "product": st.get("product_name"),
+                "price": st.get("price"),
+                "qty": st.get("qty"),
+                "customer_name": st.get("customer_name"),
+                "phone": st.get("phone"),
+                "address": text,
+                "time": int(time.time()),
+            }
+            orders.append(order_record)
+            save_json(ORDERS_FILE, orders)
+            user_state.pop(key, None)
+            save_json(STATE_FILE, user_state)
+
+            send_message(
+                chat_id,
+                f"✅ سفارش شما با کد پیگیری «{order_code}» ثبت شد!\n\n"
+                f"🛍 محصول: {order_record['product']}\n"
+                f"🔢 تعداد: {order_record['qty']}\n"
+                f"💰 {format_price(order_record['price'])}\n"
+                f"👤 نام: {order_record['customer_name']}\n"
+                f"📞 تماس: {order_record['phone']}\n"
+                f"📍 آدرس: {order_record['address']}\n\n"
+                f"کارشناسان ما برای هماهنگی ارسال با شما تماس می‌گیرند.",
+                categories_keyboard(get_categories(products)),
+            )
+
+            if ADMIN_CHAT_ID != 0:
+                try:
+                    send_message(
+                        ADMIN_CHAT_ID,
+                        f"🔔 سفارش جدید ({order_code}):\n"
+                        f"🛍 محصول: {order_record['product']}\n"
+                        f"🔢 تعداد: {order_record['qty']}\n"
+                        f"💰 {format_price(order_record['price'])}\n"
+                        f"👤 مشتری: {order_record['customer_name']}\n"
+                        f"📞 تماس: {order_record['phone']}\n"
+                        f"📍 آدرس: {order_record['address']}\n"
+                        f"🆔 آیدی کاربر: {chat_id}",
+                    )
+                except Exception:
+                    pass
+            return
+
+    show_categories(chat_id, products)
+
+
+def run_bot():
+    threading.Thread(target=start_web_server, daemon=True).start()
+    products = load_json(PRODUCTS_FILE, [])
+    orders = load_json(ORDERS_FILE, [])
+    user_state = load_json(STATE_FILE, {})
+    offset = 0
+    print("Shop bot running...")
+
+    while True:
+        try:
+            updates = tg_request("getUpdates", params={"offset": offset, "timeout": 25}, timeout=35)
+            for upd in updates:
+                update_id = upd.get("update_id")
+                if update_id is not None:
+                    offset = update_id + 1
+                if "callback_query" in upd:
+                    handle_callback(upd["callback_query"], products, orders, user_state)
+                elif "message" in upd:
+                    handle_message(upd["message"], products, orders, user_state)
+        except Exception as e:
+            print("Loop error:", e)
+            time.sleep(3)
+
+
+if __name__ == "__main__":
+    run_bot()
