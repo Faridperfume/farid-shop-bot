@@ -58,7 +58,7 @@ def save_json(path, data):
         json.dump(data, f, ensure_ascii=False, indent=2)
 
 
-def upload_binary_to_github(repo_path, binary_data, commit_msg):
+def upload_binary_to_github(repo_path, raw_bytes, commit_msg):
     if not GITHUB_TOKEN:
         return ""
     url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{repo_path}"
@@ -72,7 +72,7 @@ def upload_binary_to_github(repo_path, binary_data, commit_msg):
         if r_get.status_code == 200:
             sha = r_get.json().get("sha")
 
-        encoded = base64.b64encode(binary_data).decode("utf-8")
+        encoded = base64.b64encode(raw_bytes).decode("utf-8")
         payload = {
             "message": commit_msg,
             "content": encoded,
@@ -86,25 +86,6 @@ def upload_binary_to_github(repo_path, binary_data, commit_msg):
             return f"https://raw.githubusercontent.com/{GITHUB_REPO}/{GITHUB_BRANCH}/{repo_path}"
     except Exception as e:
         print(f"GitHub image upload error ({repo_path}):", e)
-    return ""
-
-
-def sync_tg_photo_to_github(file_id, prod_idx):
-    if not file_id or not BOT_TOKEN or not GITHUB_TOKEN:
-        return ""
-    try:
-        file_info = tg_request("getFile", {"file_id": file_id}, timeout=15)
-        file_path = file_info.get("file_path")
-        if not file_path:
-            return ""
-        dl_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}"
-        resp = requests.get(dl_url, timeout=20)
-        if resp.status_code == 200:
-            ext = os.path.splitext(file_path)[1] or ".jpg"
-            repo_path = f"images/prod_{prod_idx}_{int(time.time())}{ext}"
-            return upload_binary_to_github(repo_path, resp.content, f"Upload product image {prod_idx}")
-    except Exception as e:
-        print("Telegram photo download error:", e)
     return ""
 
 
@@ -140,19 +121,63 @@ def sync_file_to_github(filename, data_obj, commit_msg):
         return False
 
 
-def migrate_existing_photos(products):
-    updated = False
+def tg_request(method, params=None, timeout=30):
+    url = f"{API_BASE}/{method}"
+    resp = requests.post(url, json=params or {}, timeout=timeout)
+    resp.raise_for_status()
+    data = resp.json()
+    if not data.get("ok"):
+        raise RuntimeError(f"Telegram API error: {data}")
+    return data.get("result")
+
+
+def mirror_tg_photo_to_github(photo_id, idx_hint=0):
+    if not photo_id or not BOT_TOKEN or not GITHUB_TOKEN:
+        return ""
+    try:
+        file_info = tg_request("getFile", {"file_id": photo_id}, timeout=20)
+        file_path = file_info.get("file_path")
+        if not file_path:
+            return ""
+        dl_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}"
+        r_img = requests.get(dl_url, timeout=25)
+        if r_img.status_code != 200:
+            return ""
+        ext = os.path.splitext(file_path)[1] or ".jpg"
+        repo_img_path = f"images/prod_{int(time.time())}_{idx_hint}{ext}"
+        return upload_binary_to_github(repo_img_path, r_img.content, f"Upload product image {idx_hint}")
+    except Exception as e:
+        print("Mirror photo error:", e)
+        return ""
+
+
+def fetch_products_from_github():
+    url = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{GITHUB_BRANCH}/{PRODUCTS_FILE}"
+    try:
+        r = requests.get(url, params={"t": int(time.time())}, timeout=15)
+        if r.status_code == 200:
+            data = r.json()
+            if isinstance(data, list):
+                return data
+    except Exception as e:
+        print("Fetch products from GitHub error:", e)
+    return []
+
+
+def ensure_all_product_images(products):
+    changed = False
     for idx, p in enumerate(products):
-        photo_id = p.get("photo_id")
-        img_url = p.get("image", "")
-        if photo_id and not img_url:
-            new_url = sync_tg_photo_to_github(photo_id, idx + 1)
-            if new_url:
-                p["image"] = new_url
-                updated = True
-    if updated:
+        img_url = (p.get("image") or "").strip()
+        photo_id = (p.get("photo_id") or "").strip()
+        if not img_url and photo_id:
+            uploaded_url = mirror_tg_photo_to_github(photo_id, idx)
+            if uploaded_url:
+                p["image"] = uploaded_url
+                changed = True
+    if changed:
         save_json(PRODUCTS_FILE, products)
-        sync_file_to_github(PRODUCTS_FILE, products, "Auto-sync product images for website")
+        sync_file_to_github(PRODUCTS_FILE, products, "Sync product images for website")
+    return products
 
 
 def parse_int(val):
@@ -165,16 +190,6 @@ def format_toman(val):
     if num <= 0:
         return "نامشخص"
     return f"{num:,} تومان"
-
-
-def tg_request(method, params=None, timeout=30):
-    url = f"{API_BASE}/{method}"
-    resp = requests.post(url, json=params or {}, timeout=timeout)
-    resp.raise_for_status()
-    data = resp.json()
-    if not data.get("ok"):
-        raise RuntimeError(f"Telegram API error: {data}")
-    return data.get("result")
 
 
 def send_message(chat_id, text, reply_markup=None):
@@ -288,11 +303,8 @@ def product_detail_kb(prod_idx, cat_idx, in_stock):
 def show_home(chat_id, user_state):
     cart = get_user_cart(user_state, chat_id)
     text = (
-        "✨ <b>به فروشگاه اینترنتی فرید پرفیوم خوش آمدید!</b>
-
-"
-        "🌹 مرجع تخصصی عطر، ادکلن و محصولات مراقبتی با ضمانت اصالت.
-"
+        "✨ <b>به فروشگاه اینترنتی فرید پرفیوم خوش آمدید!</b>\n\n"
+        "🌹 مرجع تخصصی عطر، ادکلن و محصولات مراقبتی با ضمانت اصالت.\n"
         "از منوی پایین گزینه مورد نظر را انتخاب کنید:"
     )
     send_message(chat_id, text, main_reply_keyboard(chat_id, len(cart)))
@@ -302,8 +314,7 @@ def show_categories_menu(chat_id, products):
     cats = get_categories(products)
     send_message(
         chat_id,
-        "📁 <b>دسته‌بندی‌های فروشگاه:</b>
-لطفاً یک دسته‌بندی را انتخاب کنید:",
+        "📁 <b>دسته‌بندی‌های فروشگاه:</b>\nلطفاً یک دسته‌بندی را انتخاب کنید:",
         categories_inline_kb(cats),
     )
 
@@ -320,16 +331,11 @@ def show_product_card(chat_id, products, prod_idx):
     desc = p.get("description") or "توضیحات تکمیلی ثبت نشده است."
 
     caption = (
-        f"🏷 <b>{p.get('name')}</b>
-"
-        f"━━━━━━━━━━━━━━
-"
-        f"📁 دسته‌بندی: {cat_name}
-"
-        f"📝 توضیحات: {desc}
-"
-        f"💰 قیمت: <b>{format_toman(p.get('price'))}</b>
-"
+        f"🏷 <b>{p.get('name')}</b>\n"
+        f"━━━━━━━━━━━━━━\n"
+        f"📁 دسته‌بندی: {cat_name}\n"
+        f"📝 توضیحات: {desc}\n"
+        f"💰 قیمت: <b>{format_toman(p.get('price'))}</b>\n"
         f"📦 وضعیت موجودی: {'موجود (' + str(stock) + ' عدد)' if stock > 0 else '❌ ناموجود'}"
     )
     kb = product_detail_kb(prod_idx, cat_idx, stock > 0)
@@ -348,14 +354,12 @@ def show_cart(chat_id, products, user_state):
     if not cart:
         send_message(
             chat_id,
-            "🛒 <b>سبد خرید شما در حال حاضر خالی است.</b>
-برای انتخاب محصول وارد بخش دسته‌بندی‌ها شوید.",
+            "🛒 <b>سبد خرید شما در حال حاضر خالی است.</b>\nبرای انتخاب محصول وارد بخش دسته‌بندی‌ها شوید.",
             main_reply_keyboard(chat_id, 0),
         )
         return
 
-    lines = ["🛒 <b>سبد خرید شما:</b>
-"]
+    lines = ["🛒 <b>سبد خرید شما:</b>\n"]
     total = 0
     kb_rows = []
 
@@ -368,9 +372,8 @@ def show_cart(chat_id, products, user_state):
             sub = unit_price * qty
             total += sub
             lines.append(
-                f"▫️ <b>{p['name']}</b>
-"
-                f"   تعداد: {qty} عدد × {format_toman(unit_price)} = <b>{format_toman(sub)}</b>"
+                f"▫️ <b>{p['name']}</b>\n"
+                f" تعداد: {qty} عدد × {format_toman(unit_price)} = <b>{format_toman(sub)}</b>"
             )
             kb_rows.append(
                 [
@@ -380,14 +383,11 @@ def show_cart(chat_id, products, user_state):
                 ]
             )
 
-    lines.append(f"
-━━━━━━━━━━━━━━
-💳 <b>جمع کل قابل پرداخت: {format_toman(total)}</b>")
+    lines.append(f"\n━━━━━━━━━━━━━━\n💳 <b>جمع کل قابل پرداخت: {format_toman(total)}</b>")
     kb_rows.append([{"text": "✅ نهایی کردن و ثبت سفارش", "callback_data": "checkout"}])
     kb_rows.append([{"text": "🧹 خالی کردن سبد خرید", "callback_data": "clear_cart"}])
 
-    send_message(chat_id, "
-".join(lines), {"inline_keyboard": kb_rows})
+    send_message(chat_id, "\n".join(lines), {"inline_keyboard": kb_rows})
 
 
 def handle_callback(cb, products, orders, user_state):
@@ -416,8 +416,7 @@ def handle_callback(cb, products, orders, user_state):
             cat_name = cats[cat_idx]
             has_items = any((p.get("category") or "عمومی") == cat_name for p in products)
             text = (
-                f"📁 <b>دسته‌بندی: {cat_name}</b>
-روی محصول مورد نظر کلیک کنید تا تصویر و جزئیات آن نمایش داده شود:"
+                f"📁 <b>دسته‌بندی: {cat_name}</b>\nروی محصول مورد نظر کلیک کنید تا تصویر و جزئیات آن نمایش داده شود:"
                 if has_items
                 else f"📁 دسته‌بندی <b>{cat_name}</b> در حال حاضر خالی است."
             )
@@ -447,8 +446,7 @@ def handle_callback(cb, products, orders, user_state):
             set_user_cart(user_state, chat_id, cart)
             send_message(
                 chat_id,
-                f"✅ <b>«{p['name']}»</b> به سبد خرید اضافه شد!
-تعداد در سبد: {current_qty + 1} عدد",
+                f"✅ <b>«{p['name']}»</b> به سبد خرید اضافه شد!\nتعداد در سبد: {current_qty + 1} عدد",
                 main_reply_keyboard(chat_id, len(cart)),
             )
 
@@ -500,10 +498,7 @@ def handle_callback(cb, products, orders, user_state):
         save_json(STATE_FILE, user_state)
         send_message(
             chat_id,
-            "📝 <b>تکمیل اطلاعات ارسال (مرحله ۱ از ۳)</b>
-
-لطفاً <b>نام و نام خانوادگی</b> تحویل‌گیرنده را بنویسید:
-(برای لغو /cancel را بفرستید)",
+            "📝 <b>تکمیل اطلاعات ارسال (مرحله ۱ از ۳)</b>\n\nلطفاً <b>نام و نام خانوادگی</b> تحویل‌گیرنده را بنویسید:\n(برای لغو /cancel را بفرستید)",
         )
 
     elif data.startswith("adm_cat:") and is_admin(chat_id):
@@ -516,9 +511,7 @@ def handle_callback(cb, products, orders, user_state):
                 st["flow"] = "admin_add_name"
                 user_state[str(chat_id)] = st
                 save_json(STATE_FILE, user_state)
-                send_message(chat_id, f"✅ دسته‌بندی «{cats[cat_idx]}» انتخاب شد.
-
-۱. <b>نام محصول</b> را بنویسید:")
+                send_message(chat_id, f"✅ دسته‌بندی «{cats[cat_idx]}» انتخاب شد.\n\n۱. <b>نام محصول</b> را بنویسید:")
 
     elif data.startswith("adm_del:") and is_admin(chat_id):
         prod_idx = int(data.split(":", 1)[1])
@@ -580,30 +573,22 @@ def handle_message(msg, products, orders, user_state):
         if not mine:
             send_message(chat_id, "شما هنوز سفارشی ثبت نکرده‌اید.")
             return
-        lines = ["📦 <b>آخرین سفارش‌های شما:</b>
-"]
+        lines = ["📦 <b>آخرین سفارش‌های شما:</b>\n"]
         for o in mine[-5:]:
             items_txt = "، ".join([f"{i['name']} ({i['qty']} عدد)" for i in o.get("items", [])])
             lines.append(
-                f"🔖 کد پیگیری: <b>{o.get('order_code')}</b>
-"
-                f"🛍 اقلام: {items_txt}
-"
-                f"💳 مبلغ کل: {format_toman(o.get('total_price'))}
-"
-                f"📌 وضعیت: در حال پردازش و هماهنگی ارسال
-"
+                f"🔖 کد پیگیری: <b>{o.get('order_code')}</b>\n"
+                f"🛍 اقلام: {items_txt}\n"
+                f"💳 مبلغ کل: {format_toman(o.get('total_price'))}\n"
+                f"📌 وضعیت: در حال پردازش و هماهنگی ارسال\n"
             )
-        send_message(chat_id, "
-".join(lines))
+        send_message(chat_id, "\n".join(lines))
         return
 
     if text == "📞 پشتیبانی و مشاوره خرید":
         send_message(
             chat_id,
-            "💬 <b>پشتیبانی فروشگاه فرید پرفیوم</b>
-
-"
+            "💬 <b>پشتیبانی فروشگاه فرید پرفیوم</b>\n\n"
             "برای مشاوره انتخاب عطر یا پیگیری سفارش می‌توانید مستقیماً پیام خود را همین‌جا بنویسید یا با مدیریت در ارتباط باشید.",
         )
         return
@@ -636,22 +621,16 @@ def handle_message(msg, products, orders, user_state):
         if not orders:
             send_message(chat_id, "هنوز سفارشی ثبت نشده است.")
             return
-        lines = ["📋 <b>آخرین سفارش‌های مشتریان:</b>
-"]
+        lines = ["📋 <b>آخرین سفارش‌های مشتریان:</b>\n"]
         for o in orders[-10:]:
             items_txt = "، ".join([f"{i['name']} ×{i['qty']}" for i in o.get("items", [])])
             lines.append(
-                f"🔖 <b>{o.get('order_code')}</b> | {format_toman(o.get('total_price'))}
-"
-                f"🛍 {items_txt}
-"
-                f"👤 {o.get('customer_name')} | 📞 {o.get('phone')}
-"
-                f"📍 {o.get('address')}
-"
+                f"🔖 <b>{o.get('order_code')}</b> | {format_toman(o.get('total_price'))}\n"
+                f"🛍 {items_txt}\n"
+                f"👤 {o.get('customer_name')} | 📞 {o.get('phone')}\n"
+                f"📍 {o.get('address')}\n"
             )
-        send_message(chat_id, "
-".join(lines))
+        send_message(chat_id, "\n".join(lines))
         return
 
     if flow == "search" and text:
@@ -678,8 +657,7 @@ def handle_message(msg, products, orders, user_state):
             save_json(STATE_FILE, user_state)
             send_message(
                 chat_id,
-                "۲. <b>توضیحات محصول</b> را بنویسید (مثلاً: حجم ۱۰۰ میل، رایحه خنک و شیرین، ماندگاری بالا):
-(اگر توضیحی ندارید یک نقطه . بفرستید)",
+                "۲. <b>توضیحات محصول</b> را بنویسید (مثلاً: حجم ۱۰۰ میل، رایحه خنک و شیرین، ماندگاری بالا):\n(اگر توضیحی ندارید یک نقطه . بفرستید)",
             )
             return
 
@@ -713,8 +691,7 @@ def handle_message(msg, products, orders, user_state):
             save_json(STATE_FILE, user_state)
             send_message(
                 chat_id,
-                "۵. <b>عکس محصول</b> را همین‌جا بفرستید:
-(اگر فعلاً عکس ندارید کلمه <b>ندارم</b> را بفرستید)",
+                "۵. <b>عکس محصول</b> را همین‌جا بفرستید:\n(اگر فعلاً عکس ندارید کلمه <b>ندارم</b> را بفرستید)",
             )
             return
 
@@ -722,9 +699,7 @@ def handle_message(msg, products, orders, user_state):
             if photos:
                 file_id = photos[-1]["file_id"]
                 np["photo_id"] = file_id
-                img_url = sync_tg_photo_to_github(file_id, len(products) + 1)
-                if img_url:
-                    np["image"] = img_url
+                np["image"] = mirror_tg_photo_to_github(file_id, len(products))
             elif text == "ندارم":
                 np["photo_id"] = ""
                 np["image"] = ""
@@ -743,8 +718,7 @@ def handle_message(msg, products, orders, user_state):
             msg_gh = "✅ در گیت‌هاب و سایت نیز ذخیره شد." if saved_gh else "⚠️ خطا در اتصال به گیت‌هاب."
             send_message(
                 chat_id,
-                f"🎉 محصول <b>«{np['name']}»</b> با قیمت <b>{format_toman(np['price'])}</b> با موفقیت ثبت شد!
-{msg_gh}",
+                f"🎉 محصول <b>«{np['name']}»</b> با قیمت <b>{format_toman(np['price'])}</b> با موفقیت ثبت شد!\n{msg_gh}",
                 main_reply_keyboard(chat_id, len(get_user_cart(user_state, chat_id))),
             )
             return
@@ -764,9 +738,7 @@ def handle_message(msg, products, orders, user_state):
         }
         send_message(
             chat_id,
-            "📞 <b>مرحله ۲ از ۳ — شماره تماس</b>
-
-روی دکمه <b>«📱 ارسال شماره تماس من»</b> در پایین صفحه بزنید یا شماره موبایل خود را تایپ کنید:",
+            "📞 <b>مرحله ۲ از ۳ — شماره تماس</b>\n\nروی دکمه <b>«📱 ارسال شماره تماس من»</b> در پایین صفحه بزنید یا شماره موبایل خود را تایپ کنید:",
             kb,
         )
         return
@@ -782,9 +754,7 @@ def handle_message(msg, products, orders, user_state):
         save_json(STATE_FILE, user_state)
         send_message(
             chat_id,
-            "📍 <b>مرحله ۳ از ۳ — آدرس دقیق پستی</b>
-
-لطفاً استان، شهر، آدرس کامل و کد پستی خود را بنویسید:",
+            "📍 <b>مرحله ۳ از ۳ — آدرس دقیق پستی</b>\n\nلطفاً استان، شهر، آدرس کامل و کد پستی خود را بنویسید:",
             {"remove_keyboard": True},
         )
         return
@@ -830,28 +800,17 @@ def handle_message(msg, products, orders, user_state):
         user_state[key] = st
         save_json(STATE_FILE, user_state)
 
-        items_summary = "
-".join([f"▫️ {i['name']} ({i['qty']} عدد)" for i in order_items])
+        items_summary = "\n".join([f"▫️ {i['name']} ({i['qty']} عدد)" for i in order_items])
         send_message(
             chat_id,
-            f"🎉 <b>سفارش شما با موفقیت ثبت شد!</b>
-"
-            f"━━━━━━━━━━━━━━
-"
-            f"🔖 کد پیگیری: <b>{order_code}</b>
-"
-            f"🛍 اقلام سفارش:
-{items_summary}
-"
-            f"💳 مبلغ کل: <b>{format_toman(total_price)}</b>
-"
-            f"👤 تحویل‌گیرنده: {order_record['customer_name']}
-"
-            f"📞 تماس: {order_record['phone']}
-"
-            f"📍 آدرس: {order_record['address']}
-
-"
+            f"🎉 <b>سفارش شما با موفقیت ثبت شد!</b>\n"
+            f"━━━━━━━━━━━━━━\n"
+            f"🔖 کد پیگیری: <b>{order_code}</b>\n"
+            f"🛍 اقلام سفارش:\n{items_summary}\n"
+            f"💳 مبلغ کل: <b>{format_toman(total_price)}</b>\n"
+            f"👤 تحویل‌گیرنده: {order_record['customer_name']}\n"
+            f"📞 تماس: {order_record['phone']}\n"
+            f"📍 آدرس: {order_record['address']}\n\n"
             f"🙏 سپاس از خرید شما از <b>فرید پرفیوم</b>. همکاران ما جهت هماهنگی ارسال با شما تماس خواهند گرفت.",
             main_reply_keyboard(chat_id, 0),
         )
@@ -860,18 +819,12 @@ def handle_message(msg, products, orders, user_state):
             try:
                 send_message(
                     ADMIN_CHAT_ID,
-                    f"🚨 <b>سفارش جدید ثبت شد! ({order_code})</b>
-"
-                    f"━━━━━━━━━━━━━━
-"
-                    f"{items_summary}
-"
-                    f"💰 جمع کل: <b>{format_toman(total_price)}</b>
-"
-                    f"👤 مشتری: {order_record['customer_name']}
-"
-                    f"📞 تماس: {order_record['phone']}
-"
+                    f"🚨 <b>سفارش جدید ثبت شد! ({order_code})</b>\n"
+                    f"━━━━━━━━━━━━━━\n"
+                    f"{items_summary}\n"
+                    f"💰 جمع کل: <b>{format_toman(total_price)}</b>\n"
+                    f"👤 مشتری: {order_record['customer_name']}\n"
+                    f"📞 تماس: {order_record['phone']}\n"
                     f"📍 آدرس: {order_record['address']}",
                 )
             except Exception:
@@ -884,9 +837,13 @@ def handle_message(msg, products, orders, user_state):
 def run_bot():
     threading.Thread(target=start_web_server, daemon=True).start()
     products = load_json(PRODUCTS_FILE, [])
+    if not products:
+        products = fetch_products_from_github()
+        if products:
+            save_json(PRODUCTS_FILE, products)
+    products = ensure_all_product_images(products)
     orders = load_json(ORDERS_FILE, [])
     user_state = load_json(STATE_FILE, {})
-    migrate_existing_photos(products)
     offset = 0
     print("Farid Perfume Pro Bot running...")
 
