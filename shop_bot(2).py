@@ -58,37 +58,6 @@ def save_json(path, data):
         json.dump(data, f, ensure_ascii=False, indent=2)
 
 
-def upload_binary_to_github(repo_path, raw_bytes, commit_msg):
-    if not GITHUB_TOKEN:
-        return ""
-    url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{repo_path}"
-    headers = {
-        "Authorization": f"token {GITHUB_TOKEN}",
-        "Accept": "application/vnd.github.v3+json",
-    }
-    try:
-        sha = None
-        r_get = requests.get(url, headers=headers, params={"ref": GITHUB_BRANCH}, timeout=15)
-        if r_get.status_code == 200:
-            sha = r_get.json().get("sha")
-
-        encoded = base64.b64encode(raw_bytes).decode("utf-8")
-        payload = {
-            "message": commit_msg,
-            "content": encoded,
-            "branch": GITHUB_BRANCH,
-        }
-        if sha:
-            payload["sha"] = sha
-
-        r_put = requests.put(url, headers=headers, json=payload, timeout=20)
-        if r_put.status_code in (200, 201):
-            return f"https://raw.githubusercontent.com/{GITHUB_REPO}/{GITHUB_BRANCH}/{repo_path}"
-    except Exception as e:
-        print(f"GitHub image upload error ({repo_path}):", e)
-    return ""
-
-
 def sync_file_to_github(filename, data_obj, commit_msg):
     if not GITHUB_TOKEN:
         return False
@@ -121,67 +90,67 @@ def sync_file_to_github(filename, data_obj, commit_msg):
         return False
 
 
-def tg_request(method, params=None, timeout=30):
-    url = f"{API_BASE}/{method}"
-    resp = requests.post(url, json=params or {}, timeout=timeout)
-    resp.raise_for_status()
-    data = resp.json()
-    if not data.get("ok"):
-        raise RuntimeError(f"Telegram API error: {data}")
-    return data.get("result")
-
-
-def mirror_tg_photo_to_github(photo_id, idx_hint=0):
-    if not photo_id or not BOT_TOKEN or not GITHUB_TOKEN:
+def upload_photo_to_github(file_id, prod_index):
+    if not BOT_TOKEN or not GITHUB_TOKEN or not file_id:
         return ""
     try:
-        file_info = tg_request("getFile", {"file_id": photo_id}, timeout=20)
-        file_path = file_info.get("file_path")
-        if not file_path:
+        r_info = requests.get(f"{API_BASE}/getFile", params={"file_id": file_id}, timeout=15).json()
+        if not r_info.get("ok"):
             return ""
-        dl_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}"
-        r_img = requests.get(dl_url, timeout=25)
-        if r_img.status_code != 200:
-            return ""
+        file_path = r_info["result"]["file_path"]
         ext = os.path.splitext(file_path)[1] or ".jpg"
-        repo_img_path = f"images/prod_{int(time.time())}_{idx_hint}{ext}"
-        return upload_binary_to_github(repo_img_path, r_img.content, f"Upload product image {idx_hint}")
+        img_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}"
+        img_bytes = requests.get(img_url, timeout=20).content
+        if not img_bytes:
+            return ""
+
+        gh_path = f"images/prod_{int(time.time())}_{prod_index}{ext}"
+        api_url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{gh_path}"
+        headers = {
+            "Authorization": f"token {GITHUB_TOKEN}",
+            "Accept": "application/vnd.github.v3+json",
+        }
+        sha = None
+        r_get = requests.get(api_url, headers=headers, params={"ref": GITHUB_BRANCH}, timeout=15)
+        if r_get.status_code == 200:
+            sha = r_get.json().get("sha")
+
+        payload = {
+            "message": f"Upload product image {gh_path}",
+            "content": base64.b64encode(img_bytes).decode("utf-8"),
+            "branch": GITHUB_BRANCH,
+        }
+        if sha:
+            payload["sha"] = sha
+
+        r_put = requests.put(api_url, headers=headers, json=payload, timeout=20)
+        if r_put.status_code in (200, 201):
+            return f"https://raw.githubusercontent.com/{GITHUB_REPO}/{GITHUB_BRANCH}/{gh_path}"
     except Exception as e:
-        print("Mirror photo error:", e)
-        return ""
+        print("Photo upload error:", e)
+    return ""
 
 
-def fetch_products_from_github():
-    url = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{GITHUB_BRANCH}/{PRODUCTS_FILE}"
-    try:
-        r = requests.get(url, params={"t": int(time.time())}, timeout=15)
-        if r.status_code == 200:
-            data = r.json()
-            if isinstance(data, list):
-                return data
-    except Exception as e:
-        print("Fetch products from GitHub error:", e)
-    return []
-
-
-def ensure_all_product_images(products):
+def migrate_missing_images(products):
     changed = False
     for idx, p in enumerate(products):
-        img_url = (p.get("image") or "").strip()
-        photo_id = (p.get("photo_id") or "").strip()
-        if not img_url and photo_id:
-            uploaded_url = mirror_tg_photo_to_github(photo_id, idx)
-            if uploaded_url:
-                p["image"] = uploaded_url
+        if p.get("photo_id") and not p.get("image"):
+            url = upload_photo_to_github(p["photo_id"], idx)
+            if url:
+                p["image"] = url
                 changed = True
     if changed:
         save_json(PRODUCTS_FILE, products)
-        sync_file_to_github(PRODUCTS_FILE, products, "Sync product images for website")
-    return products
+        sync_file_to_github(PRODUCTS_FILE, products, "Sync product images")
 
 
 def parse_int(val):
-    digits = re.sub(r"[^\d]", "", str(val or ""))
+    persian_digits = "۰۱۲۳۴۵۶۷۸۹"
+    arabic_digits = "٠١٢٣٤٥٦٧٨٩"
+    s = str(val or "")
+    for i in range(10):
+        s = s.replace(persian_digits[i], str(i)).replace(arabic_digits[i], str(i))
+    digits = re.sub(r"[^\d]", "", s)
     return int(digits) if digits else 0
 
 
@@ -190,6 +159,16 @@ def format_toman(val):
     if num <= 0:
         return "نامشخص"
     return f"{num:,} تومان"
+
+
+def tg_request(method, params=None, timeout=30):
+    url = f"{API_BASE}/{method}"
+    resp = requests.post(url, json=params or {}, timeout=timeout)
+    resp.raise_for_status()
+    data = resp.json()
+    if not data.get("ok"):
+        raise RuntimeError(f"Telegram API error: {data}")
+    return data.get("result")
 
 
 def send_message(chat_id, text, reply_markup=None):
@@ -252,6 +231,61 @@ def set_user_cart(user_state, chat_id, cart):
     st["cart"] = cart
     user_state[key] = st
     save_json(STATE_FILE, user_state)
+
+
+def get_applied_coupons(user_state, chat_id):
+    st = user_state.get(str(chat_id), {})
+    return st.get("applied_coupons", [])
+
+
+def set_applied_coupons(user_state, chat_id, coupons):
+    key = str(chat_id)
+    st = user_state.get(key, {})
+    st["applied_coupons"] = coupons
+    user_state[key] = st
+    save_json(STATE_FILE, user_state)
+
+
+def calculate_cart_totals(cart, products, applied_coupons):
+    applied_upper = {c.strip().upper() for c in (applied_coupons or []) if c}
+    subtotal = 0
+    total_discount = 0
+    item_details = []
+
+    for item in cart:
+        p_idx = item["prod_idx"]
+        qty = item["qty"]
+        if 0 <= p_idx < len(products):
+            p = products[p_idx]
+            unit_price = parse_int(p.get("price"))
+            line_sub = unit_price * qty
+            subtotal += line_sub
+
+            d_code = (p.get("discount_code") or "").strip().upper()
+            d_percent = parse_int(p.get("discount_percent", 0))
+            line_disc = 0
+            code_matched = False
+
+            if d_code and d_percent > 0 and d_code in applied_upper:
+                line_disc = int(round(line_sub * d_percent / 100.0))
+                total_discount += line_disc
+                code_matched = True
+
+            item_details.append({
+                "prod_idx": p_idx,
+                "product": p,
+                "qty": qty,
+                "unit_price": unit_price,
+                "line_sub": line_sub,
+                "line_disc": line_disc,
+                "final_line": max(0, line_sub - line_disc),
+                "discount_code": d_code,
+                "discount_percent": d_percent,
+                "code_matched": code_matched,
+            })
+
+    final_total = max(0, subtotal - total_discount)
+    return subtotal, total_discount, final_total, item_details
 
 
 def main_reply_keyboard(chat_id, cart_count=0):
@@ -338,6 +372,9 @@ def show_product_card(chat_id, products, prod_idx):
         f"💰 قیمت: <b>{format_toman(p.get('price'))}</b>\n"
         f"📦 وضعیت موجودی: {'موجود (' + str(stock) + ' عدد)' if stock > 0 else '❌ ناموجود'}"
     )
+    if is_admin(chat_id) and p.get("discount_code"):
+        caption += f"\n🎟 کد تخفیف ویژه (ادمین): <code>{p.get('discount_code')}</code> ({p.get('discount_percent')}%)"
+
     kb = product_detail_kb(prod_idx, cat_idx, stock > 0)
     photo_id = p.get("photo_id")
     if photo_id:
@@ -359,31 +396,42 @@ def show_cart(chat_id, products, user_state):
         )
         return
 
+    applied_coupons = get_applied_coupons(user_state, chat_id)
+    subtotal, total_discount, final_total, details = calculate_cart_totals(cart, products, applied_coupons)
+
     lines = ["🛒 <b>سبد خرید شما:</b>\n"]
-    total = 0
     kb_rows = []
 
-    for item in cart:
-        p_idx = item["prod_idx"]
-        qty = item["qty"]
-        if 0 <= p_idx < len(products):
-            p = products[p_idx]
-            unit_price = parse_int(p.get("price"))
-            sub = unit_price * qty
-            total += sub
-            lines.append(
-                f"▫️ <b>{p['name']}</b>\n"
-                f" تعداد: {qty} عدد × {format_toman(unit_price)} = <b>{format_toman(sub)}</b>"
-            )
-            kb_rows.append(
-                [
-                    {"text": f"➕ {p['name'][:15]}", "callback_data": f"c_inc:{p_idx}"},
-                    {"text": "➖", "callback_data": f"c_dec:{p_idx}"},
-                    {"text": "🗑 حذف", "callback_data": f"c_del:{p_idx}"},
-                ]
-            )
+    for d in details:
+        p = d["product"]
+        p_idx = d["prod_idx"]
+        qty = d["qty"]
+        unit_price = d["unit_price"]
+        line_sub = d["line_sub"]
 
-    lines.append(f"\n━━━━━━━━━━━━━━\n💳 <b>جمع کل قابل پرداخت: {format_toman(total)}</b>")
+        item_line = (
+            f"▫️ <b>{p['name']}</b>\n"
+            f"   تعداد: {qty} عدد × {format_toman(unit_price)} = <b>{format_toman(line_sub)}</b>"
+        )
+        if d["code_matched"]:
+            item_line += f"\n   🎁 تخفیف ویژه ({d['discount_percent']}٪ با کد <code>{d['discount_code']}</code>): <b>-{format_toman(d['line_disc'])}</b>"
+        lines.append(item_line)
+
+        kb_rows.append(
+            [
+                {"text": f"➕ {p['name'][:15]}", "callback_data": f"c_inc:{p_idx}"},
+                {"text": "➖", "callback_data": f"c_dec:{p_idx}"},
+                {"text": "🗑 حذف", "callback_data": f"c_del:{p_idx}"},
+            ]
+        )
+
+    lines.append("\n━━━━━━━━━━━━━━")
+    if total_discount > 0:
+        lines.append(f"💵 جمع اولیه: {format_toman(subtotal)}")
+        lines.append(f"🎉 مجموع تخفیف اعمال‌شده: <b>-{format_toman(total_discount)}</b>")
+    lines.append(f"💳 <b>مبلغ نهایی قابل پرداخت: {format_toman(final_total)}</b>")
+
+    kb_rows.append([{"text": "🎟 وارد کردن کد تخفیف", "callback_data": "enter_coupon"}])
     kb_rows.append([{"text": "✅ نهایی کردن و ثبت سفارش", "callback_data": "checkout"}])
     kb_rows.append([{"text": "🧹 خالی کردن سبد خرید", "callback_data": "clear_cart"}])
 
@@ -453,6 +501,20 @@ def handle_callback(cb, products, orders, user_state):
     elif data == "view_cart":
         show_cart(chat_id, products, user_state)
 
+    elif data == "enter_coupon":
+        cart = get_user_cart(user_state, chat_id)
+        if not cart:
+            send_message(chat_id, "سبد خرید شما خالی است.")
+            return
+        st = user_state.get(str(chat_id), {})
+        st["flow"] = "apply_coupon"
+        user_state[str(chat_id)] = st
+        save_json(STATE_FILE, user_state)
+        send_message(
+            chat_id,
+            "🎟 <b>اعمال کد تخفیف ویژه</b>\n\nکد تخفیفی که در استوری یا پیج دریافت کرده‌اید را به انگلیسی وارد کنید:\n(برای انصراف /cancel را بفرستید)",
+        )
+
     elif data.startswith("c_inc:"):
         prod_idx = int(data.split(":", 1)[1])
         cart = get_user_cart(user_state, chat_id)
@@ -484,6 +546,7 @@ def handle_callback(cb, products, orders, user_state):
 
     elif data == "clear_cart":
         set_user_cart(user_state, chat_id, [])
+        set_applied_coupons(user_state, chat_id, [])
         delete_message(chat_id, message_id)
         send_message(chat_id, "🧹 سبد خرید شما خالی شد.", main_reply_keyboard(chat_id, 0))
 
@@ -512,6 +575,32 @@ def handle_callback(cb, products, orders, user_state):
                 user_state[str(chat_id)] = st
                 save_json(STATE_FILE, user_state)
                 send_message(chat_id, f"✅ دسته‌بندی «{cats[cat_idx]}» انتخاب شد.\n\n۱. <b>نام محصول</b> را بنویسید:")
+
+    elif data.startswith("adm_disc:") and is_admin(chat_id):
+        st = user_state.get(str(chat_id), {})
+        if st.get("flow") == "admin_ask_discount":
+            choice = data.split(":", 1)[1]
+            delete_message(chat_id, message_id)
+            if choice == "yes":
+                st["flow"] = "admin_add_disc_percent"
+                user_state[str(chat_id)] = st
+                save_json(STATE_FILE, user_state)
+                send_message(
+                    chat_id,
+                    "🔢 <b>درصد تخفیف ویژه</b> برای این محصول را وارد کنید (فقط عدد بین ۱ تا ۹۹، مثلاً <code>15</code> برای ۱۵ درصد تخفیف):",
+                )
+            else:
+                np = st.get("new_prod", {})
+                np["discount_code"] = ""
+                np["discount_percent"] = 0
+                st["new_prod"] = np
+                st["flow"] = "admin_add_photo"
+                user_state[str(chat_id)] = st
+                save_json(STATE_FILE, user_state)
+                send_message(
+                    chat_id,
+                    "۶. <b>عکس محصول</b> را همین‌جا بفرستید:\n(اگر فعلاً عکس ندارید کلمه <b>ندارم</b> را بفرستید)",
+                )
 
     elif data.startswith("adm_del:") and is_admin(chat_id):
         prod_idx = int(data.split(":", 1)[1])
@@ -579,7 +668,7 @@ def handle_message(msg, products, orders, user_state):
             lines.append(
                 f"🔖 کد پیگیری: <b>{o.get('order_code')}</b>\n"
                 f"🛍 اقلام: {items_txt}\n"
-                f"💳 مبلغ کل: {format_toman(o.get('total_price'))}\n"
+                f"💳 مبلغ نهایی: {format_toman(o.get('total_price'))}\n"
                 f"📌 وضعیت: در حال پردازش و هماهنگی ارسال\n"
             )
         send_message(chat_id, "\n".join(lines))
@@ -624,8 +713,9 @@ def handle_message(msg, products, orders, user_state):
         lines = ["📋 <b>آخرین سفارش‌های مشتریان:</b>\n"]
         for o in orders[-10:]:
             items_txt = "، ".join([f"{i['name']} ×{i['qty']}" for i in o.get("items", [])])
+            disc_info = f" (با {format_toman(o.get('discount_amount'))} تخفیف)" if parse_int(o.get("discount_amount", 0)) > 0 else ""
             lines.append(
-                f"🔖 <b>{o.get('order_code')}</b> | {format_toman(o.get('total_price'))}\n"
+                f"🔖 <b>{o.get('order_code')}</b> | {format_toman(o.get('total_price'))}{disc_info}\n"
                 f"🛍 {items_txt}\n"
                 f"👤 {o.get('customer_name')} | 📞 {o.get('phone')}\n"
                 f"📍 {o.get('address')}\n"
@@ -646,6 +736,45 @@ def handle_message(msg, products, orders, user_state):
             for i, p in matches
         ]
         send_message(chat_id, f"🔍 نتایج جستجو برای «{text}»:", {"inline_keyboard": rows})
+        return
+
+    if flow == "apply_coupon" and text:
+        st.pop("flow", None)
+        user_state[key] = st
+        save_json(STATE_FILE, user_state)
+
+        entered = text.strip().upper()
+        cart = get_user_cart(user_state, chat_id)
+        matched_products = []
+
+        for item in cart:
+            p_idx = item["prod_idx"]
+            if 0 <= p_idx < len(products):
+                p = products[p_idx]
+                p_code = (p.get("discount_code") or "").strip().upper()
+                p_pct = parse_int(p.get("discount_percent", 0))
+                if p_code and p_pct > 0 and p_code == entered:
+                    matched_products.append((p["name"], p_pct))
+
+        if not matched_products:
+            send_message(
+                chat_id,
+                f"❌ کد تخفیف <code>{entered}</code> معتبر نیست یا مربوط به محصولات موجود در سبد خرید شما نمی‌باشد.",
+            )
+            show_cart(chat_id, products, user_state)
+            return
+
+        coupons = get_applied_coupons(user_state, chat_id)
+        if entered not in coupons:
+            coupons.append(entered)
+            set_applied_coupons(user_state, chat_id, coupons)
+
+        matched_txt = "، ".join([f"«{name}» ({pct}٪ تخفیف)" for name, pct in matched_products])
+        send_message(
+            chat_id,
+            f"🎉 <b>کد تخفیف <code>{entered}</code> با موفقیت اعمال شد!</b>\nتخفیف روی: {matched_txt}",
+        )
+        show_cart(chat_id, products, user_state)
         return
 
     if is_admin(chat_id) and flow and flow.startswith("admin_add_"):
@@ -682,27 +811,74 @@ def handle_message(msg, products, orders, user_state):
             return
 
         if flow == "admin_add_stock" and text:
-            if not text.isdigit():
+            stock_num = parse_int(text)
+            if stock_num <= 0 and text != "0":
                 send_message(chat_id, "⚠️ لطفاً موجودی را با عدد وارد کنید (مثال: 5):")
                 return
-            np["stock"] = int(text)
+            np["stock"] = stock_num
+            st["new_prod"] = np
+            st["flow"] = "admin_ask_discount"
+            user_state[key] = st
+            save_json(STATE_FILE, user_state)
+            disc_kb = {
+                "inline_keyboard": [
+                    [
+                        {"text": "✅ بله، کد تخفیف ویژه بگذار", "callback_data": "adm_disc:yes"},
+                        {"text": "❌ خیر، بدون کد تخفیف", "callback_data": "adm_disc:no"},
+                    ]
+                ]
+            }
+            send_message(
+                chat_id,
+                "۵. <b>آیا می‌خواهید برای این محصول کد تخفیف ویژه (مخصوص استوری و تبلیغات) تعریف کنید؟</b>",
+                disc_kb,
+            )
+            return
+
+        if flow == "admin_add_disc_percent" and text:
+            pct = parse_int(text)
+            if pct <= 0 or pct >= 100:
+                send_message(chat_id, "⚠️ لطفاً یک عدد معتبر بین ۱ تا ۹۹ برای درصد تخفیف وارد کنید (مثلاً 15):")
+                return
+            np["discount_percent"] = pct
+            st["new_prod"] = np
+            st["flow"] = "admin_add_disc_code"
+            user_state[key] = st
+            save_json(STATE_FILE, user_state)
+            price_val = parse_int(np.get("price", 0))
+            discounted_preview = int(round(price_val * (100 - pct) / 100.0))
+            send_message(
+                chat_id,
+                f"✅ تخفیف <b>{pct}٪</b> تنظیم شد (قیمت با تخفیف: <b>{format_toman(discounted_preview)}</b>).\n\n"
+                f"🔤 حالا <b>کد تخفیف دلخواه</b> را به انگلیسی بنویسید (مثال: <code>INSTA{pct}</code> یا <code>FARID{pct}</code>):",
+            )
+            return
+
+        if flow == "admin_add_disc_code" and text:
+            code_clean = re.sub(r"\s+", "", text).upper()
+            if len(code_clean) < 2:
+                send_message(chat_id, "⚠️ کد تخفیف باید حداقل ۲ حرف یا عدد باشد (مثلاً INSTA10):")
+                return
+            np["discount_code"] = code_clean
+            st["new_prod"] = np
             st["flow"] = "admin_add_photo"
             user_state[key] = st
             save_json(STATE_FILE, user_state)
             send_message(
                 chat_id,
-                "۵. <b>عکس محصول</b> را همین‌جا بفرستید:\n(اگر فعلاً عکس ندارید کلمه <b>ندارم</b> را بفرستید)",
+                f"✅ کد تخفیف <code>{code_clean}</code> ({np.get('discount_percent')}٪) برای این محصول ثبت شد.\n\n"
+                "۶. <b>عکس محصول</b> را همین‌جا بفرستید:\n(اگر فعلاً عکس ندارید کلمه <b>ندارم</b> را بفرستید)",
             )
             return
 
         if flow == "admin_add_photo":
             if photos:
-                file_id = photos[-1]["file_id"]
-                np["photo_id"] = file_id
-                np["image"] = mirror_tg_photo_to_github(file_id, len(products))
+                np["photo_id"] = photos[-1]["file_id"]
+                img_url = upload_photo_to_github(np["photo_id"], len(products))
+                if img_url:
+                    np["image"] = img_url
             elif text == "ندارم":
                 np["photo_id"] = ""
-                np["image"] = ""
             else:
                 send_message(chat_id, "لطفاً یک عکس ارسال کنید یا کلمه «ندارم» را بفرستید:")
                 return
@@ -715,10 +891,14 @@ def handle_message(msg, products, orders, user_state):
             user_state[key] = st
             save_json(STATE_FILE, user_state)
 
-            msg_gh = "✅ در گیت‌هاب و سایت نیز ذخیره شد." if saved_gh else "⚠️ خطا در اتصال به گیت‌هاب."
+            msg_gh = "✅ در سایت و گیت‌هاب نیز ذخیره شد." if saved_gh else "⚠️ خطا در اتصال به گیت‌هاب."
+            disc_summary = ""
+            if np.get("discount_code"):
+                disc_summary = f"\n🎟 کد تخفیف ویژه این محصول: <code>{np['discount_code']}</code> ({np['discount_percent']}٪ تخفیف)"
+
             send_message(
                 chat_id,
-                f"🎉 محصول <b>«{np['name']}»</b> با قیمت <b>{format_toman(np['price'])}</b> با موفقیت ثبت شد!\n{msg_gh}",
+                f"🎉 محصول <b>«{np['name']}»</b> با قیمت <b>{format_toman(np['price'])}</b> با موفقیت ثبت شد!{disc_summary}\n{msg_gh}",
                 main_reply_keyboard(chat_id, len(get_user_cart(user_state, chat_id))),
             )
             return
@@ -761,26 +941,32 @@ def handle_message(msg, products, orders, user_state):
 
     if flow == "checkout_address" and text:
         cart = get_user_cart(user_state, chat_id)
-        order_items = []
-        total_price = 0
+        applied_coupons = get_applied_coupons(user_state, chat_id)
+        subtotal, total_discount, final_total, details = calculate_cart_totals(cart, products, applied_coupons)
 
-        for item in cart:
-            p_idx = item["prod_idx"]
-            qty = item["qty"]
-            if 0 <= p_idx < len(products):
-                p = products[p_idx]
-                price = parse_int(p.get("price"))
-                total_price += price * qty
-                order_items.append({"name": p["name"], "qty": qty, "price": price})
-                current_stock = parse_int(p.get("stock", 0))
-                p["stock"] = max(0, current_stock - qty)
+        order_items = []
+        for d in details:
+            p = d["product"]
+            qty = d["qty"]
+            order_items.append({
+                "name": p["name"],
+                "qty": qty,
+                "price": d["unit_price"],
+                "discount": d["line_disc"],
+                "coupon": d["discount_code"] if d["code_matched"] else "",
+            })
+            current_stock = parse_int(p.get("stock", 0))
+            p["stock"] = max(0, current_stock - qty)
 
         order_code = f"FP-{int(time.time()) % 100000}"
         order_record = {
             "order_code": order_code,
             "user_id": chat_id,
             "items": order_items,
-            "total_price": total_price,
+            "subtotal_price": subtotal,
+            "discount_amount": total_discount,
+            "applied_coupons": applied_coupons,
+            "total_price": final_total,
             "customer_name": st.get("chk_name"),
             "phone": st.get("chk_phone"),
             "address": text,
@@ -797,17 +983,20 @@ def handle_message(msg, products, orders, user_state):
         st.pop("chk_name", None)
         st.pop("chk_phone", None)
         st["cart"] = []
+        st["applied_coupons"] = []
         user_state[key] = st
         save_json(STATE_FILE, user_state)
 
         items_summary = "\n".join([f"▫️ {i['name']} ({i['qty']} عدد)" for i in order_items])
+        disc_line = f"\n🎁 تخفیف اعمال‌شده: <b>-{format_toman(total_discount)}</b>" if total_discount > 0 else ""
+
         send_message(
             chat_id,
             f"🎉 <b>سفارش شما با موفقیت ثبت شد!</b>\n"
             f"━━━━━━━━━━━━━━\n"
             f"🔖 کد پیگیری: <b>{order_code}</b>\n"
-            f"🛍 اقلام سفارش:\n{items_summary}\n"
-            f"💳 مبلغ کل: <b>{format_toman(total_price)}</b>\n"
+            f"🛍 اقلام سفارش:\n{items_summary}{disc_line}\n"
+            f"💳 مبلغ نهایی: <b>{format_toman(final_total)}</b>\n"
             f"👤 تحویل‌گیرنده: {order_record['customer_name']}\n"
             f"📞 تماس: {order_record['phone']}\n"
             f"📍 آدرس: {order_record['address']}\n\n"
@@ -821,8 +1010,8 @@ def handle_message(msg, products, orders, user_state):
                     ADMIN_CHAT_ID,
                     f"🚨 <b>سفارش جدید ثبت شد! ({order_code})</b>\n"
                     f"━━━━━━━━━━━━━━\n"
-                    f"{items_summary}\n"
-                    f"💰 جمع کل: <b>{format_toman(total_price)}</b>\n"
+                    f"{items_summary}{disc_line}\n"
+                    f"💰 جمع قابل پرداخت: <b>{format_toman(final_total)}</b>\n"
                     f"👤 مشتری: {order_record['customer_name']}\n"
                     f"📞 تماس: {order_record['phone']}\n"
                     f"📍 آدرس: {order_record['address']}",
@@ -837,13 +1026,9 @@ def handle_message(msg, products, orders, user_state):
 def run_bot():
     threading.Thread(target=start_web_server, daemon=True).start()
     products = load_json(PRODUCTS_FILE, [])
-    if not products:
-        products = fetch_products_from_github()
-        if products:
-            save_json(PRODUCTS_FILE, products)
-    products = ensure_all_product_images(products)
     orders = load_json(ORDERS_FILE, [])
     user_state = load_json(STATE_FILE, {})
+    threading.Thread(target=migrate_missing_images, args=(products,), daemon=True).start()
     offset = 0
     print("Farid Perfume Pro Bot running...")
 
