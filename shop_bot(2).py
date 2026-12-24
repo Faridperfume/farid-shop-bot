@@ -11,7 +11,7 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "9182855261:AAFc2XICdeqAcHrXWtYe-jTRxRfx
 ADMIN_CHAT_ID = int(os.environ.get("ADMIN_CHAT_ID", "7079034310"))
 
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
-GITHUB_REPO = "Amirandedx/farid-shop-bot"
+GITHUB_REPO = "Faridperfume/farid-shop-bot"
 GITHUB_BRANCH = "main"
 
 PRODUCTS_FILE = "products.json"
