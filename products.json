@@ -34,5 +34,16 @@
     "stock": 20,
     "photo_id": "AgACAgQAAxkBAAPnaywAAQwXoj36P6bPyHHVcYP23JFUAAJWEGsbV9BgUe8utIQysko3AQADAgADeQADPQQ",
     "image": "https://raw.githubusercontent.com/Faridperfume/farid-shop-bot/main/images/prod_1798143014_3.jpg"
+  },
+  {
+    "category": "عطر و ادکلن",
+    "name": "ادکلن جیبی ژکساف victorحجم 22میل",
+    "description": "ژکساف Victor ۲۲ میل؛ استایل خوشبو در جیب شما!\nعطری با امضای مردانه، جسور و ماندگار؛ دقیقاً به اندازه قرارهای مهم، سفرهای کوتاه و روزهای شلوغ. بدون نیاز به حمل شیشه‌های سنگین، همیشه آماده برای تمدید رایحه در هر لحظه.\n​امضای جیب‌نشین آقایان؛ ژکساف Victor\n​۲۲ میل انرژی، اعتمادبه‌نفس و پخش بوی ماندگار\n​همراه همیشگی کیف، جیب و داشبورد\n​حجم جیبی، حس لاکچری.. رایحه خنک آکوا بولگاری",
+    "price": 570000,
+    "stock": 5,
+    "discount_percent": 20,
+    "discount_code": "INSTA20",
+    "photo_id": "AgACAgQAAxkBAAIBWGstwLs1T7tvrDhXizft7tOFqyPfAALsEGsbY61xUVMPUJUs9l3IAQADAgADeQADPQQ",
+    "image": "https://raw.githubusercontent.com/Faridperfume/farid-shop-bot/main/images/prod_1798160572_4.jpg"
   }
 ]
